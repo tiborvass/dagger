@@ -2434,7 +2434,9 @@ func (c *Cache) syncResultSnapshotLeasesLocked(ctx context.Context, res *sharedR
 	// value, so its hold keeps the snapshot.
 	held := c.snapshotsHeldByDependencies(ctx, res)
 	for i := range links {
-		if _, ok := held[links[i].RefKey]; ok {
+		if links[i].Independent {
+			links[i].Borrowed = false
+		} else if _, ok := held[links[i].RefKey]; ok {
 			links[i].Borrowed = true
 		}
 	}
@@ -4191,7 +4193,7 @@ func sameSnapshotRefLinkSet(a, b []PersistedSnapshotRefLink) bool {
 		return false
 	}
 	key := func(link PersistedSnapshotRefLink) string {
-		return fmt.Sprintf("%q %q %q %t", link.RefKey, link.Role, link.OutputPath, link.Borrowed)
+		return fmt.Sprintf("%q %q %q %t %t", link.RefKey, link.Role, link.OutputPath, link.Borrowed, link.Independent)
 	}
 	counts := make(map[string]int, len(a))
 	for _, link := range a {

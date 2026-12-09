@@ -67,6 +67,9 @@ func EnsureBackingSnapshot[T lateBackingSnapshot](ctx context.Context, row dagql
 }
 
 func (cache *CacheVolume) ensureBackingSnapshot(ctx context.Context) (bool, func(context.Context) error, error) {
+	if cache.Sharing == CacheSharingModeCopyOnWrite {
+		return false, nil, checkCOWBackend()
+	}
 	if currentCacheVolumeDir() != nil {
 		// A directory-backed volume has no snapshot to own. Its source is
 		// evaluated here, as a snapshot-backed volume that has no snapshot

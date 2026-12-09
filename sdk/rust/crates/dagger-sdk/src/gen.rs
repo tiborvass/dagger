@@ -21846,6 +21846,8 @@ pub enum ArtifactDimensionKind {
 }
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub enum CacheSharingMode {
+    #[serde(rename = "COPY_ON_WRITE")]
+    CopyOnWrite,
     #[serde(rename = "LOCKED")]
     Locked,
     #[serde(rename = "PRIVATE")]

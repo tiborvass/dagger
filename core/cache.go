@@ -50,6 +50,15 @@ type CacheVolume struct {
 	Sharing              CacheSharingMode
 	Owner                string
 
+	// GenerationRoot and GenerationParent are explicit DAG dependencies of a
+	// per-execution COPY_ON_WRITE generation. The public volume has neither.
+	GenerationRoot   dagql.ObjectResult[*CacheVolume]
+	GenerationParent dagql.ObjectResult[*CacheVolume]
+	cowSnapshot      bkcache.ImmutableRef
+	cowInput         bkcache.ImmutableRef
+	cowInputID       string
+	cowInputSelected bool
+
 	// backingMu is EnsureBackingSnapshot's lock; see backingSnapshotMu.
 	backingMu       sync.Mutex
 	mu              sync.Mutex
@@ -105,8 +114,22 @@ func (cache *CacheVolume) AttachDependencyResults(
 ) ([]dagql.AnyResult, error) {
 	_ = ctx
 	_ = self
+	var deps []dagql.AnyResult
+	if cache != nil {
+		for _, ref := range []*dagql.ObjectResult[*CacheVolume]{&cache.GenerationRoot, &cache.GenerationParent} {
+			if ref.Self() == nil {
+				continue
+			}
+			attached, err := attachCacheVolumeResult(attach, *ref, "cache generation dependency")
+			if err != nil {
+				return nil, err
+			}
+			*ref = attached
+			deps = append(deps, attached)
+		}
+	}
 	if cache == nil || !cache.Source.Valid || cache.Source.Value.Self() == nil {
-		return nil, nil
+		return deps, nil
 	}
 	attached, err := attach(cache.Source.Value)
 	if err != nil {
@@ -117,10 +140,13 @@ func (cache *CacheVolume) AttachDependencyResults(
 		return nil, fmt.Errorf("attach cache volume source: unexpected result %T", attached)
 	}
 	cache.Source = dagql.NonNull(typed)
-	return []dagql.AnyResult{typed}, nil
+	return append(deps, typed), nil
 }
 
 func (cache *CacheVolume) OnRelease(ctx context.Context) error {
+	if cache.Sharing == CacheSharingModeCopyOnWrite {
+		return cache.releaseCOW(ctx)
+	}
 	cache.mu.Lock()
 	snapshot := cache.snapshot
 	releaseSnapshot := cache.releaseSnapshot
@@ -154,6 +180,15 @@ func (cache *CacheVolume) getSnapshotSelector() string {
 }
 
 func (cache *CacheVolume) CacheUsageSize(ctx context.Context, sizeProvider dagql.CacheUsageSizeProvider, identity string) (int64, bool, error) {
+	if cache.Sharing == CacheSharingModeCopyOnWrite {
+		for _, link := range cache.PersistedSnapshotRefLinks() {
+			if link.RefKey == identity && sizeProvider != nil {
+				size, err := sizeProvider.SnapshotSize(ctx, identity)
+				return size, err == nil, err
+			}
+		}
+		return 0, false, nil
+	}
 	cache.mu.Lock()
 	snapshot := cache.snapshot
 	snapshotID := cache.snapshotID
@@ -182,6 +217,13 @@ func (cache *CacheVolume) CacheUsageSize(ctx context.Context, sizeProvider dagql
 }
 
 func (cache *CacheVolume) CacheUsageIdentities() []string {
+	if cache.Sharing == CacheSharingModeCopyOnWrite {
+		var ids []string
+		for _, link := range cache.PersistedSnapshotRefLinks() {
+			ids = append(ids, link.RefKey)
+		}
+		return ids
+	}
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if cache.snapshot != nil {
@@ -194,6 +236,11 @@ func (cache *CacheVolume) CacheUsageIdentities() []string {
 }
 
 func (cache *CacheVolume) PersistedSnapshotRefLinks() []dagql.PersistedSnapshotRefLink {
+	if cache.Sharing == CacheSharingModeCopyOnWrite {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		return cache.cowLinksLocked()
+	}
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 
@@ -340,13 +387,16 @@ func (s *cacheVolumeStore) release(ctx context.Context, snapshotID string) error
 }
 
 type persistedCacheVolumePayload struct {
-	Form           string           `json:"form"`
-	Key            string           `json:"key"`
-	Namespace      string           `json:"namespace,omitempty"`
-	SourceResultID uint64           `json:"sourceResultID,omitempty"`
-	Sharing        CacheSharingMode `json:"sharing,omitempty"`
-	Owner          string           `json:"owner,omitempty"`
-	Selector       string           `json:"selector,omitempty"`
+	Form                     string           `json:"form"`
+	Key                      string           `json:"key"`
+	Namespace                string           `json:"namespace,omitempty"`
+	SourceResultID           uint64           `json:"sourceResultID,omitempty"`
+	Sharing                  CacheSharingMode `json:"sharing,omitempty"`
+	Owner                    string           `json:"owner,omitempty"`
+	Selector                 string           `json:"selector,omitempty"`
+	GenerationRootResultID   uint64           `json:"generationRootResultID,omitempty"`
+	GenerationParentResultID uint64           `json:"generationParentResultID,omitempty"`
+	InputSelected            bool             `json:"inputSelected,omitempty"`
 }
 
 func (cache *CacheVolume) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
@@ -362,7 +412,22 @@ func (cache *CacheVolume) EncodePersistedObject(ctx context.Context, enc *dagql.
 		}
 		sourceResultID = encoded
 	}
+	var rootID, parentID uint64
+	var err error
+	if cache.GenerationRoot.Self() != nil {
+		rootID, err = encodePersistedObjectRef(enc, cache.GenerationRoot, "cache generation root")
+		if err != nil {
+			return dagql.PersistedObjectEncoding{}, err
+		}
+	}
+	if cache.GenerationParent.Self() != nil {
+		parentID, err = encodePersistedObjectRef(enc, cache.GenerationParent, "cache generation parent")
+		if err != nil {
+			return dagql.PersistedObjectEncoding{}, err
+		}
+	}
 	cache.mu.Lock()
+	inputSelected := cache.cowInputSelected
 	selector := cache.selector
 	if selector == "" {
 		selector = "/"
@@ -378,15 +443,21 @@ func (cache *CacheVolume) EncodePersistedObject(ctx context.Context, enc *dagql.
 			Role:   "snapshot",
 		}}
 	}
+	if cache.Sharing == CacheSharingModeCopyOnWrite {
+		snapshotLinks = cache.cowLinksLocked()
+	}
 	cache.mu.Unlock()
 	payload, err := json.Marshal(persistedCacheVolumePayload{
-		Form:           persistedBackingForm(cache.foreignUninitialized, len(snapshotLinks) != 0),
-		Key:            cache.Key,
-		Namespace:      cache.Namespace,
-		SourceResultID: sourceResultID,
-		Sharing:        cache.Sharing,
-		Owner:          cache.Owner,
-		Selector:       selector,
+		Form:                     persistedBackingForm(cache.foreignUninitialized, len(snapshotLinks) != 0 || inputSelected),
+		Key:                      cache.Key,
+		Namespace:                cache.Namespace,
+		SourceResultID:           sourceResultID,
+		Sharing:                  cache.Sharing,
+		Owner:                    cache.Owner,
+		Selector:                 selector,
+		GenerationRootResultID:   rootID,
+		GenerationParentResultID: parentID,
+		InputSelected:            inputSelected,
 	})
 	if err != nil {
 		return dagql.PersistedObjectEncoding{}, fmt.Errorf("marshal persisted cache volume payload: %w", err)
@@ -465,6 +536,16 @@ func (*CacheVolume) DecodePersistedObject(ctx context.Context, dec *dagql.Persis
 		persisted.Sharing,
 		persisted.Owner,
 	)
+	var err error
+	cache.GenerationRoot, err = loadPersistedObjectResultByResultID[*CacheVolume](ctx, dec, persisted.GenerationRootResultID, "cache generation root")
+	if err != nil {
+		return nil, err
+	}
+	cache.GenerationParent, err = loadPersistedObjectResultByResultID[*CacheVolume](ctx, dec, persisted.GenerationParentResultID, "cache generation parent")
+	if err != nil {
+		return nil, err
+	}
+	cache.cowInputSelected = persisted.InputSelected
 	cache.foreignUninitialized = persisted.Form == foreignUninitialized
 	cache.selector = persisted.Selector
 	if cache.selector == "" {
@@ -478,11 +559,12 @@ func (*CacheVolume) DecodePersistedObject(ctx context.Context, dec *dagql.Persis
 		return nil, err
 	}
 	for _, link := range links {
-		if link.Role != "snapshot" {
-			continue
+		switch link.Role {
+		case "snapshot":
+			cache.snapshotID = link.RefKey
+		case "input":
+			cache.cowInputID = link.RefKey
 		}
-		cache.snapshotID = link.RefKey
-		break
 	}
 	return cache, nil
 }
@@ -504,6 +586,9 @@ func (cache *CacheVolume) Sync(ctx context.Context) error {
 }
 
 func (cache *CacheVolume) InitializeSnapshot(ctx context.Context) error {
+	if cache.Sharing == CacheSharingModeCopyOnWrite {
+		return checkCOWBackend()
+	}
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 
@@ -814,6 +899,8 @@ var (
 		"Keeps a cache volume for a single build pipeline")
 	CacheSharingModeLocked = CacheSharingModes.Register("LOCKED",
 		"Shares the cache volume amongst many build pipelines, but will serialize the writes")
+	CacheSharingModeCopyOnWrite = CacheSharingModes.RegisterView("COPY_ON_WRITE", AfterVersion("v1.0.0-beta.33"),
+		"Forks an immutable cache snapshot for each execution and publishes a new snapshot only on exit zero. Concurrent executions have private writes; chained executions inherit their predecessor. Services use private writes without publishing. Requires snapshot-backed cache volumes. Cache contents must not be required for build correctness.")
 )
 
 func (mode CacheSharingMode) Type() *ast.Type {

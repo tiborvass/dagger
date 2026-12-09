@@ -25254,6 +25254,8 @@ func (v CacheSharingMode) Name() string {
 		return "PRIVATE"
 	case CacheSharingModeLocked:
 		return "LOCKED"
+	case CacheSharingModeCopyOnWrite:
+		return "COPY_ON_WRITE"
 	default:
 		return ""
 	}
@@ -25282,6 +25284,8 @@ func (v *CacheSharingMode) UnmarshalJSON(dt []byte) error {
 	switch s {
 	case "":
 		*v = ""
+	case "COPY_ON_WRITE":
+		*v = CacheSharingModeCopyOnWrite
 	case "LOCKED":
 		*v = CacheSharingModeLocked
 	case "PRIVATE":
@@ -25303,6 +25307,9 @@ const (
 
 	// Shares the cache volume amongst many build pipelines, but will serialize the writes
 	CacheSharingModeLocked CacheSharingMode = "LOCKED"
+
+	// Forks an immutable cache snapshot for each execution and publishes a new snapshot only on exit zero. Concurrent executions have private writes; chained executions inherit their predecessor. Services use private writes without publishing. Requires snapshot-backed cache volumes. Cache contents must not be required for build correctness.
+	CacheSharingModeCopyOnWrite CacheSharingMode = "COPY_ON_WRITE"
 )
 
 // A convention for joining words into an identifier.

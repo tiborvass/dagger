@@ -92,6 +92,9 @@ class ArtifactDimensionKind(Enum):
 class CacheSharingMode(Enum):
     """Sharing mode of the cache volume."""
 
+    COPY_ON_WRITE = "COPY_ON_WRITE"
+    """Forks an immutable cache snapshot for each execution and publishes a new snapshot only on exit zero. Concurrent executions have private writes; chained executions inherit their predecessor. Services use private writes without publishing. Requires snapshot-backed cache volumes. Cache contents must not be required for build correctness."""
+
     LOCKED = "LOCKED"
     """Shares the cache volume amongst many build pipelines, but will serialize the writes"""
 

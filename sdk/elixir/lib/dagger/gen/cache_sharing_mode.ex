@@ -6,7 +6,7 @@ defmodule Dagger.CacheSharingMode do
 
   use Dagger.Core.Base, kind: :enum, name: "CacheSharingMode"
 
-  @type t() :: :SHARED | :PRIVATE | :LOCKED
+  @type t() :: :SHARED | :PRIVATE | :LOCKED | :COPY_ON_WRITE
 
   @doc """
   Shares the cache volume amongst many build pipelines
@@ -26,6 +26,12 @@ defmodule Dagger.CacheSharingMode do
   @spec locked() :: :LOCKED
   def locked(), do: :LOCKED
 
+  @doc """
+  Forks an immutable cache snapshot for each execution and publishes a new snapshot only on exit zero. Concurrent executions have private writes; chained executions inherit their predecessor. Services use private writes without publishing. Requires snapshot-backed cache volumes. Cache contents must not be required for build correctness.
+  """
+  @spec copy_on_write() :: :COPY_ON_WRITE
+  def copy_on_write(), do: :COPY_ON_WRITE
+
   @doc false
   @spec from_string(String.t()) :: t()
   def from_string(string)
@@ -33,4 +39,5 @@ defmodule Dagger.CacheSharingMode do
   def from_string("SHARED"), do: :SHARED
   def from_string("PRIVATE"), do: :PRIVATE
   def from_string("LOCKED"), do: :LOCKED
+  def from_string("COPY_ON_WRITE"), do: :COPY_ON_WRITE
 end

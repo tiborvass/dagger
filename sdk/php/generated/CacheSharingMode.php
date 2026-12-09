@@ -21,4 +21,7 @@ enum CacheSharingMode: string
 
     /** Shares the cache volume amongst many build pipelines, but will serialize the writes */
     case LOCKED = 'LOCKED';
+
+    /** Forks an immutable cache snapshot for each execution and publishes a new snapshot only on exit zero. Concurrent executions have private writes; chained executions inherit their predecessor. Services use private writes without publishing. Requires snapshot-backed cache volumes. Cache contents must not be required for build correctness. */
+    case COPY_ON_WRITE = 'COPY_ON_WRITE';
 }

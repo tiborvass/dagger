@@ -713,6 +713,10 @@ type PersistedSnapshotRefLink struct {
 	// none for this result. It isn't persisted: after a restart, the copy's
 	// imported links attach leases of their own again.
 	Borrowed bool `json:"borrowed,omitempty"`
+	// Independent requires an owner lease even when a dependency currently
+	// holds this snapshot. Use it when that dependency can replace its backing:
+	// keeping the dependency alive does not keep its old snapshot alive.
+	Independent bool `json:"independent,omitempty"`
 }
 
 // PersistedSnapshotRefLinkProvider is the shared interface used by persistable

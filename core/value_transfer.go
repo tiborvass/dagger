@@ -88,6 +88,7 @@ func (family foreignFamilyCodec) NormalizeForeign(v dagql.PersistedPayloadVisit)
 			return dagql.ForeignPayload{}, err
 		}
 		p.Form = foreignUninitialized
+		p.InputSelected = false
 		payload = p
 	case "ClientFilesyncMirror":
 		var p persistedClientFilesyncMirrorPayload
@@ -236,8 +237,8 @@ func (family foreignFamilyCodec) ValidateForeign(v dagql.PersistedPayloadVisit) 
 		if err := readForeignPayload(v.Payload, &p); err != nil {
 			return err
 		}
-		if p.Form != foreignUninitialized {
-			return fmt.Errorf("foreign cache volume requires foreign_uninitialized")
+		if p.Form != foreignUninitialized || p.InputSelected {
+			return fmt.Errorf("foreign cache volume requires uninitialized local state")
 		}
 	case "ClientFilesyncMirror":
 		var p persistedClientFilesyncMirrorPayload

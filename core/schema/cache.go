@@ -19,6 +19,10 @@ func (s *cacheSchema) Name() string {
 
 func (s *cacheSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
+		dagql.NodeFunc("__cacheVolumeGeneration", s.cacheVolumeGeneration).
+			View(AfterVersion("v1.0.0-beta.33")).
+			IsPersistable().
+			Doc("(Internal-only) Records the input and output cache snapshots of one execution."),
 		dagql.NodeFuncWithDynamicInputs("cacheVolume", s.cacheVolume, s.cacheVolumeCacheKey).
 			IsPersistable().
 			Doc("Constructs a cache volume for a given cache key.").
@@ -134,4 +138,23 @@ func namespaceFromModule(ctx context.Context, m *core.Module) (string, error) {
 	}
 
 	return "mod(" + name + symbolic + ")", nil
+}
+
+// Execution is the ordinary withExec recipe digest. It distinguishes generation
+// records without adding the selected generation to the artifact's call key.
+type cacheVolumeGenerationArgs struct {
+	Previous  core.CacheVolumeID
+	Execution string
+}
+
+func (s *cacheSchema) cacheVolumeGeneration(ctx context.Context, _ dagql.ObjectResult[*core.Query], args cacheVolumeGenerationArgs) (*core.CacheVolume, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	previous, err := args.Previous.Load(ctx, srv)
+	if err != nil {
+		return nil, err
+	}
+	return core.NewCacheGeneration(previous)
 }

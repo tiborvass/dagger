@@ -404,6 +404,11 @@ var persistedContainerRecipeVisitors = map[string]persistedLazyVisitor{
 	"withoutUnixSocket": parentOnly(func(p *persistedContainerWithoutUnixSocketLazy) *uint64 { return &p.ParentResultID }),
 	"import":            parentAndSource("sourceResultID", func(p *persistedContainerImportLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerImportLazy) *uint64 { return &p.SourceResultID }),
 	"withExec": persistedLazyStructVisitor(func(p *persistedContainerExecLazy, w *persistedRefWalker) error {
+		for i := range p.CacheGenerations {
+			if err := w.at("cacheGenerations").index(i).child("volumeResultID", &p.CacheGenerations[i].VolumeResultID); err != nil {
+				return err
+			}
+		}
 		if err := w.child("parentResultID", &p.ParentResultID); err != nil {
 			return err
 		}
@@ -517,10 +522,17 @@ var persistedVolumeVisitor = persistedStructVisitor("", func(p *persistedVolumeP
 	return sshfs.child("serviceHostResultID", &p.SSHFS.ServiceHostResultID)
 })
 
-// persistedCacheVolumeVisitor: the optional source row is an ordinary child;
-// the mutable snapshot is local backing configuration.
+// Sources and copy-on-write generation records are ordinary DAG children.
+// Mutable volumes and immutable generation snapshots are local backing, so
+// artifact transfer never requires shipping cache contents.
 var persistedCacheVolumeVisitor = persistedStructVisitor(dagql.PersistedRefLocalBacking, func(p *persistedCacheVolumePayload, w *persistedRefWalker) error {
-	return w.child("sourceResultID", &p.SourceResultID)
+	if err := w.child("sourceResultID", &p.SourceResultID); err != nil {
+		return err
+	}
+	if err := w.child("generationRootResultID", &p.GenerationRootResultID); err != nil {
+		return err
+	}
+	return w.child("generationParentResultID", &p.GenerationParentResultID)
 })
 
 var persistedClientFilesyncMirrorVisitor = persistedStructVisitor(dagql.PersistedRefLocalBacking, func(*persistedClientFilesyncMirrorPayload, *persistedRefWalker) error { return nil })

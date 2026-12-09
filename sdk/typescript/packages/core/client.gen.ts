@@ -436,6 +436,11 @@ export type Bytes = string & {__Bytes: never}
 export enum CacheSharingMode {
 
   /**
+   * Forks an immutable cache snapshot for each execution and publishes a new snapshot only on exit zero. Concurrent executions have private writes; chained executions inherit their predecessor. Services use private writes without publishing. Requires snapshot-backed cache volumes. Cache contents must not be required for build correctness.
+   */
+  CopyOnWrite = "COPY_ON_WRITE",
+
+  /**
    * Shares the cache volume amongst many build pipelines, but will serialize the writes
    */
   Locked = "LOCKED",
@@ -457,6 +462,8 @@ export enum CacheSharingMode {
  */
 export function CacheSharingModeValueToName(value: CacheSharingMode): string {
   switch (value) {
+    case CacheSharingMode.CopyOnWrite:
+      return "COPY_ON_WRITE"
     case CacheSharingMode.Locked:
       return "LOCKED"
     case CacheSharingMode.Private:
@@ -474,6 +481,8 @@ export function CacheSharingModeValueToName(value: CacheSharingMode): string {
  */
 export function CacheSharingModeNameToValue(name: string): CacheSharingMode {
   switch (name) {
+    case "COPY_ON_WRITE":
+      return CacheSharingMode.CopyOnWrite
     case "LOCKED":
       return CacheSharingMode.Locked
     case "PRIVATE":

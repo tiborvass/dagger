@@ -1,0 +1,12 @@
+kind: Added
+body: |
+  Cache volumes support `sharing: COPY_ON_WRITE`. Each execution writes to a
+  private snapshot. Exit zero commits its state for later builds; failure
+  discards the writes. Chained executions retain their predecessor's state.
+  Cache contents do not enter the artifact cache key. This first phase requires
+  snapshot-backed cache volumes; directory-backed volumes and remote state sync
+  are not yet supported.
+time: 2026-12-09T09:00:00Z
+custom:
+  Author: grouville
+  PR: ""

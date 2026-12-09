@@ -106,11 +106,12 @@ type ContainerExecOpts struct {
 type ContainerExecState struct {
 	LazyState
 
-	Parent        dagql.ObjectResult[*Container]
-	Opts          ContainerExecOpts
-	ExecMD        *engineutil.ExecutionMetadata
-	ModuleContext dagql.ObjectResult[*Module]
-	FunctionCall  *FunctionCall
+	Parent           dagql.ObjectResult[*Container]
+	Opts             ContainerExecOpts
+	ExecMD           *engineutil.ExecutionMetadata
+	ModuleContext    dagql.ObjectResult[*Module]
+	FunctionCall     *FunctionCall
+	CacheGenerations []cacheMountGeneration
 
 	// EngineWork marks an exec run as the engine's own work (WithEngineWork):
 	// the process it starts with nesting does the engine's own work too, and
@@ -137,13 +138,24 @@ type ContainerExecLazy struct {
 	State *ContainerExecState
 }
 
+type cacheMountGeneration struct {
+	Target string
+	Volume dagql.ObjectResult[*CacheVolume]
+}
+
+type persistedCacheMountGeneration struct {
+	Target         string `json:"target"`
+	VolumeResultID uint64 `json:"volumeResultID"`
+}
+
 type persistedContainerExecLazy struct {
-	ParentResultID                 uint64                        `json:"parentResultID"`
-	ModuleContextResultID          uint64                        `json:"moduleContextResultID,omitempty"`
-	Opts                           ContainerExecOpts             `json:"opts"`
-	ExecMD                         *engineutil.ExecutionMetadata `json:"execMD,omitempty"`
-	VolatileCacheHitParentResultID uint64                        `json:"volatileCacheHitParentResultID,omitempty"`
-	VolatileCacheHitVolatileEnv    []string                      `json:"volatileCacheHitVolatileEnv,omitempty"`
+	CacheGenerations               []persistedCacheMountGeneration `json:"cacheGenerations,omitempty"`
+	ParentResultID                 uint64                          `json:"parentResultID"`
+	ModuleContextResultID          uint64                          `json:"moduleContextResultID,omitempty"`
+	Opts                           ContainerExecOpts               `json:"opts"`
+	ExecMD                         *engineutil.ExecutionMetadata   `json:"execMD,omitempty"`
+	VolatileCacheHitParentResultID uint64                          `json:"volatileCacheHitParentResultID,omitempty"`
+	VolatileCacheHitVolatileEnv    []string                        `json:"volatileCacheHitVolatileEnv,omitempty"`
 }
 
 // ContainerVolatileExecCacheHitLazy materializes from a broad volatile exec
@@ -233,6 +245,7 @@ func (lazy *ContainerExecLazy) EvaluateContainerGroup(ctx context.Context, ctr *
 			if err := materializeContainerMetadataFromParent(ctx, ctr, lazy.State.Parent); err != nil {
 				return err
 			}
+			lazy.State.applyCacheGenerations(ctr)
 			ctr.ImageRef = ""
 			return nil
 		})
@@ -256,6 +269,15 @@ func (lazy *ContainerExecLazy) AttachDependencies(ctx context.Context, attach fu
 	lazy.State.Parent = parent
 
 	deps := []dagql.AnyResult{parent}
+	for i := range lazy.State.CacheGenerations {
+		g := &lazy.State.CacheGenerations[i]
+		attached, err := attachCacheVolumeResult(attach, g.Volume, "exec cache generation")
+		if err != nil {
+			return nil, err
+		}
+		g.Volume = attached
+		deps = append(deps, attached)
+	}
 	if lazy.State.ModuleContext.Self() != nil {
 		attached, err := attach(lazy.State.ModuleContext)
 		if err != nil {
@@ -304,7 +326,16 @@ func (lazy *ContainerExecLazy) persisted(enc *dagql.PersistEncodeContext) (persi
 			return persistedContainerExecLazy{}, err
 		}
 	}
+	var generations []persistedCacheMountGeneration
+	for _, g := range lazy.State.CacheGenerations {
+		id, err := encodePersistedObjectRef(enc, g.Volume, "exec cache generation")
+		if err != nil {
+			return persistedContainerExecLazy{}, err
+		}
+		generations = append(generations, persistedCacheMountGeneration{Target: g.Target, VolumeResultID: id})
+	}
 	return persistedContainerExecLazy{
+		CacheGenerations:      generations,
 		ParentResultID:        parentID,
 		ModuleContextResultID: moduleContextID,
 		Opts:                  lazy.State.Opts,
@@ -702,6 +733,8 @@ type execMountState struct {
 	MountType pb.MountType
 
 	SourceRef bkcache.Ref
+	COWInput  bkcache.ImmutableRef
+	COWVolume dagql.ObjectResult[*CacheVolume]
 
 	TmpfsOpt *pb.TmpfsOpt
 	// TmpfsDisk keeps the temp mount in a directory on the engine's disk
@@ -761,6 +794,12 @@ func lockMountedCaches(ctx context.Context, mounts []ContainerMount) (_ func(), 
 			continue
 		}
 		cacheSelf := ctrMount.CacheSource.Volume.Self()
+		if cacheSelf.Sharing == CacheSharingModeCopyOnWrite {
+			if err := checkCOWBackend(); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		var dirID string
 		if dir != nil {
 			ident, err := cacheSelf.dirIdentity(ctx)
@@ -821,6 +860,10 @@ func cacheSharingModeLocksWrites(mode CacheSharingMode) bool {
 func (plan *materializedExecPlan) releaseActives(ctx context.Context) error {
 	var rerr error
 	for i := len(plan.States) - 1; i >= 0; i-- {
+		if pin := plan.States[i].COWInput; pin != nil {
+			rerr = errors.Join(rerr, pin.Release(ctx))
+			plan.States[i].COWInput = nil
+		}
 		active := plan.States[i].ActiveRef
 		if active == nil {
 			continue
@@ -867,7 +910,20 @@ func prepareMounts(
 		}
 	}()
 
-	materializeState := func(state *execMountState) error {
+	cowMounts := map[*CacheVolume]*execMountState{}
+	materializeState := func(state *execMountState) (rerr error) {
+		defer func() {
+			if rerr != nil && state.COWInput != nil {
+				_ = state.COWInput.Release(context.WithoutCancel(ctx))
+				state.COWInput = nil
+			}
+		}()
+		makeMutableForMount := makeMutable
+		if state.COWVolume.Self() != nil {
+			makeMutableForMount = func(dest string, ref bkcache.ImmutableRef) (bkcache.MutableRef, error) {
+				return forkCOWSnapshot(ctx, cache, ref, "copy-on-write cache "+dest)
+			}
+		}
 		var mountable bkcache.Mountable
 		if state.SourceRef != nil {
 			mountable = state.SourceRef
@@ -910,7 +966,7 @@ func prepareMounts(
 						if state.SourceRef != nil && !ok {
 							return fmt.Errorf("mount %s writable output needs immutable input, got %T", state.Dest, state.SourceRef)
 						}
-						active, err := makeMutable(state.Dest, iref)
+						active, err := makeMutableForMount(state.Dest, iref)
 						if err != nil {
 							return err
 						}
@@ -923,7 +979,7 @@ func prepareMounts(
 							mountable = mutable
 						} else {
 							iref := state.SourceRef.(bkcache.ImmutableRef)
-							active, err := makeMutable(state.Dest, iref)
+							active, err := makeMutableForMount(state.Dest, iref)
 							if err != nil {
 								return err
 							}
@@ -939,7 +995,7 @@ func prepareMounts(
 							}
 							iref = parsed
 						}
-						active, err := makeMutable(state.Dest, iref)
+						active, err := makeMutableForMount(state.Dest, iref)
 						if err != nil {
 							return err
 						}
@@ -985,7 +1041,7 @@ func prepareMounts(
 					}
 					iref = parsed
 				}
-				active, err := makeMutable(state.Dest, iref)
+				active, err := makeMutableForMount(state.Dest, iref)
 				if err != nil {
 					return err
 				}
@@ -1093,6 +1149,12 @@ func prepareMounts(
 			cacheSrc := ctrMount.CacheSource
 			if cacheSrc.Volume.Self() == nil {
 				return materialized, fmt.Errorf("mount %d has nil cache volume source", i)
+			}
+			if cacheSrc.Volume.Self().Sharing == CacheSharingModeCopyOnWrite {
+				if err := setupCOWMount(ctx, mountState, cacheSrc.Volume, cowMounts, false); err != nil {
+					return materialized, err
+				}
+				break
 			}
 			if dir := currentCacheVolumeDir(); dir != nil {
 				path, err := pinnedCacheVolumeDir(ctx, dir, cacheSrc.Volume.Self())
@@ -1436,6 +1498,10 @@ func (container *Container) WithExec(
 		callerRecipe:   dagql.CallerRecipe(ctx),
 		readScope:      dagql.CurrentReadScope(ctx),
 	}
+	if err := state.createCacheGenerations(ctx, container); err != nil {
+		return err
+	}
+	state.applyCacheGenerations(container)
 	container.Lazy = &ContainerExecLazy{State: state}
 	container.ImageRef = ""
 	container.MetaSnapshot = new(LazyAccessor[bkcache.ImmutableRef, *Container])
@@ -1683,6 +1749,10 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		releaseActives := func() error {
 			var releaseErr error
 			for i := len(mountStates) - 1; i >= 0; i-- {
+				if pin := mountStates[i].COWInput; pin != nil {
+					releaseErr = errors.Join(releaseErr, pin.Release(context.WithoutCancel(ctx)))
+					mountStates[i].COWInput = nil
+				}
 				active := mountStates[i].ActiveRef
 				if active == nil {
 					continue
@@ -1737,7 +1807,20 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			desc := fmt.Sprintf("mount %s from exec %s", dest, strings.Join(metaSpec.Args, " "))
 			return cache.New(ctx, ref, bkcache.WithDescription(desc))
 		}
-		materializeState := func(state *execMountState) error {
+		cowMounts := map[*CacheVolume]*execMountState{}
+		materializeState := func(state *execMountState) (rerr error) {
+			defer func() {
+				if rerr != nil && state.COWInput != nil {
+					_ = state.COWInput.Release(context.WithoutCancel(ctx))
+					state.COWInput = nil
+				}
+			}()
+			makeMutableForMount := makeMutable
+			if state.COWVolume.Self() != nil {
+				makeMutableForMount = func(dest string, ref bkcache.ImmutableRef) (bkcache.MutableRef, error) {
+					return forkCOWSnapshot(ctx, cache, ref, "copy-on-write cache "+dest)
+				}
+			}
 			var mountable bkcache.Mountable
 			if state.SourceRef != nil {
 				mountable = state.SourceRef
@@ -1778,7 +1861,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 							if state.SourceRef != nil && !ok {
 								return fmt.Errorf("mount %s writable output needs immutable input, got %T", state.Dest, state.SourceRef)
 							}
-							active, err := makeMutable(state.Dest, iref)
+							active, err := makeMutableForMount(state.Dest, iref)
 							if err != nil {
 								return err
 							}
@@ -1791,7 +1874,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 								mountable = mutable
 							} else {
 								iref := state.SourceRef.(bkcache.ImmutableRef)
-								active, err := makeMutable(state.Dest, iref)
+								active, err := makeMutableForMount(state.Dest, iref)
 								if err != nil {
 									return err
 								}
@@ -1807,7 +1890,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 								}
 								iref = parsed
 							}
-							active, err := makeMutable(state.Dest, iref)
+							active, err := makeMutableForMount(state.Dest, iref)
 							if err != nil {
 								return err
 							}
@@ -1853,7 +1936,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 						}
 						iref = parsed
 					}
-					active, err := makeMutable(state.Dest, iref)
+					active, err := makeMutableForMount(state.Dest, iref)
 					if err != nil {
 						return err
 					}
@@ -1965,6 +2048,12 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 				cacheSrc := ctrMount.CacheSource
 				if cacheSrc.Volume.Self() == nil {
 					return failPrepare(fmt.Errorf("mount %d has nil cache volume source", i))
+				}
+				if cacheSrc.Volume.Self().Sharing == CacheSharingModeCopyOnWrite {
+					if err := setupCOWMount(ctx, mountState, cacheSrc.Volume, cowMounts, true); err != nil {
+						return failPrepare(err)
+					}
+					break
 				}
 				if dir := currentCacheVolumeDir(); dir != nil {
 					path, err := pinnedCacheVolumeDir(ctx, dir, cacheSrc.Volume.Self())
@@ -2519,6 +2608,22 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		if invalidateErr != nil {
 			return invalidateErr
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		publishCaches := false
+		if len(cowMounts) != 0 {
+			code, err := cowExecExitCode(ctx, mountStates)
+			if err != nil {
+				return err
+			}
+			publishCaches = code == 0
+			if !publishCaches {
+				for _, mount := range cowMounts {
+					mount.ApplyOutput = nil
+				}
+			}
+		}
 		profApplyStartNS := wcprof.NowNS()
 		applyErr := applyOutputs()
 		if wcprof.Enabled(ctx) {
@@ -2530,6 +2635,23 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		}
 		if applyErr != nil {
 			return applyErr
+		}
+		if publishCaches {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// Artifact outputs have committed. From this point, publishing a
+			// reusable hint is best effort and must not fail a successful exec
+			// after another volume's pointer has already advanced.
+			publishCtx := context.WithoutCancel(ctx)
+			for _, mount := range cowMounts {
+				if mount.Readonly {
+					continue
+				}
+				if err := publishCOWGeneration(publishCtx, mount.COWVolume); err != nil {
+					slog.WarnContext(ctx, "failed to publish copy-on-write cache generation", "cache", mount.COWVolume.Self().Key, "error", err)
+				}
+			}
 		}
 		return nil
 	})
@@ -2639,6 +2761,13 @@ func decodePersistedContainerExecLazy(
 		ExecMD:         persisted.ExecMD,
 		ModuleContext:  moduleContext,
 		originalExecMD: copyExecInputMetadata(persisted.ExecMD),
+	}
+	for _, saved := range persisted.CacheGenerations {
+		volume, err := loadPersistedObjectResultByResultID[*CacheVolume](ctx, dec, saved.VolumeResultID, "exec cache generation")
+		if err != nil {
+			return nil, err
+		}
+		state.CacheGenerations = append(state.CacheGenerations, cacheMountGeneration{Target: saved.Target, Volume: volume})
 	}
 	return &ContainerExecLazy{State: state}, nil
 }
