@@ -92,6 +92,33 @@ func TestReadPinOfAFreshVolumeLeavesItsFirstPinFirst(t *testing.T) {
 	require.Equal(t, "run 1", from)
 }
 
+func TestIdleNotificationFollowsTheLastWriter(t *testing.T) {
+	s := openStore(t, t.TempDir(), nil)
+	ident := Identity{Key: "shared"}
+	var idle []string
+	s.OnIdle(func(id string) { idle = append(idle, id) })
+	a, err := s.Acquire(t.Context(), ident, true, emptyPopulate)
+	require.NoError(t, err)
+	b, err := s.Acquire(t.Context(), ident, true, emptyPopulate)
+	require.NoError(t, err)
+	reader, err := s.Acquire(t.Context(), ident, false, emptyPopulate)
+	require.NoError(t, err)
+	s.NoteUse("session", ident, true, false)
+	a.Release()
+	require.Empty(t, idle)
+	_, sessions := s.TakeIdleUsers(ident.ID())
+	require.Empty(t, sessions, "a writer remains")
+	b.Release()
+	b.Release()
+	require.Equal(t, []string{ident.ID()}, idle, "readers do not delay the save")
+	reader.Release()
+	require.Len(t, idle, 1)
+	volume, sessions := s.TakeIdleUsers(ident.ID())
+	require.Equal(t, ident, volume)
+	require.Equal(t, []string{"session"}, sessions)
+	require.Empty(t, s.TakeUsed("session"))
+}
+
 func TestTakeUsedReturnsWhatASessionWrote(t *testing.T) {
 	s := openStore(t, t.TempDir(), nil)
 	a, b, c := Identity{Key: "a"}, Identity{Key: "b"}, Identity{Key: "c"}
@@ -115,6 +142,11 @@ func TestVolumeAServiceMountedWritableIsNeverTaken(t *testing.T) {
 	s.NoteUse("one", db, true, false)
 	s.NoteUse("one", plain, true, false)
 	s.NoteUse("two", db, true, true)
+	use(t, s, db, true, "f", 10)
+	_, sessions := s.TakeIdleUsers(db.ID())
+	require.Empty(t, sessions)
+	_, err := s.ReadPin(db)
+	require.ErrorIs(t, err, ErrBusy, "a queued save cannot copy a service volume")
 	require.Equal(t, []Identity{plain}, s.TakeUsed("one"), "another session's service made it one that is not taken")
 	s.NoteUse("three", db, true, false)
 	require.Empty(t, s.TakeUsed("three"), "it stays one for as long as the engine runs")

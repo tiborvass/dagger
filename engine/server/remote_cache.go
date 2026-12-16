@@ -106,7 +106,7 @@ type RemoteCacheAdapter struct {
 	// nil for an adapter of no server.
 	ledger *sessionLedger
 	// fills fills the engine's cache volumes from the service's copies, and
-	// saver saves them when sessions end; nil when they are snapshots.
+	// saver saves them when idle and at session end. Both are nil for snapshots.
 	fills *volumeFiller
 	saver *volumeSaver
 	// saves hands the saver's copies to the connection that sends them.
@@ -133,8 +133,7 @@ func (a *RemoteCacheAdapter) FillVolumes(copies []protocol.VolumeCopy, get remot
 	a.fills.fill(copies, get)
 }
 
-// TakeVolumeSave waits for the next copy of a cache volume that a session's end
-// made, for the connection to send to the service.
+// TakeVolumeSave waits for the next cache volume copy to send to the service.
 func (a *RemoteCacheAdapter) TakeVolumeSave(ctx context.Context) (*remotecache.VolumeSave, error) {
 	select {
 	case save := <-a.saves:

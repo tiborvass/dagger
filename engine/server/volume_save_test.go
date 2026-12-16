@@ -41,7 +41,7 @@ func newSaverEnv(t *testing.T) *saverEnv {
 	t.Cleanup(func() { _ = store.Close() })
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	adapter := &RemoteCacheAdapter{saves: make(chan *remotecache.VolumeSave)}
+	adapter := &RemoteCacheAdapter{saves: make(chan *remotecache.VolumeSave), ledger: &sessionLedger{}}
 	adapter.saver = newVolumeSaver(ctx, store, "linux/amd64", adapter)
 	return &saverEnv{store: store, adapter: adapter, saver: adapter.saver, ctx: ctx, cancel: cancel}
 }
@@ -101,6 +101,147 @@ func manyFiles(prefix string, n int) map[string]string {
 		files[fmt.Sprintf("file%02d", i)] = fmt.Sprintf("%s %d %s", prefix, i, string(make([]byte, 10000)))
 	}
 	return files
+}
+
+func TestVolumeSaverSavesAfterTheLastWriter(t *testing.T) {
+	t.Parallel()
+	e := newSaverEnv(t)
+	ident := cachevolumedir.Identity{Key: "shared"}
+	e.adapter.ledger.sessionStarted("a", "client-a", "claim-a")
+	e.adapter.ledger.sessionStarted("b", "client-b", "claim-b")
+	writer, err := e.store.Acquire(t.Context(), ident, true, nil)
+	require.NoError(t, err)
+	e.store.NoteUse("a", ident, true, false)
+	e.mount(t, "b", ident, manyFiles("one", 3))
+	e.none(t)
+	require.Zero(t, e.adapter.exports.count(), "one writer is still mounted")
+	writer.Release()
+	time.Sleep(volumeIdleDelay / 2)
+	last := time.Now()
+	e.mount(t, "a", ident, map[string]string{"last": "write"})
+	save := e.take(t)
+	require.GreaterOrEqual(t, time.Since(last), volumeIdleDelay, "the second release reset the delay")
+	require.Equal(t, []string{"claim-a", "claim-b"}, save.Claims)
+	require.Equal(t, 1, e.adapter.exports.count())
+	save.Done(nil)
+	e.idle(t)
+	e.saver.sessionEnded("a", "claim-a")
+	e.saver.sessionEnded("b", "claim-b")
+	require.Zero(t, e.adapter.exports.count(), "the saved volume needs no fallback")
+}
+
+func TestVolumeSaverWriterDuringUpload(t *testing.T) {
+	t.Parallel()
+	e := newSaverEnv(t)
+	e.adapter.ledger.sessionStarted("s", "client", "claim")
+	ident := cachevolumedir.Identity{Key: "rust-inc"}
+	e.mount(t, "s", ident, manyFiles("before", 3))
+	first := e.take(t)
+	e.mount(t, "s", ident, map[string]string{"file01": "after"})
+	time.Sleep(volumeIdleDelay)
+	e.none(t)
+	first.Done(nil)
+	second := e.take(t)
+	require.Equal(t, []string{"claim"}, second.Claims)
+	require.NotEqual(t, first.Copy.Objects[0].Digest, second.Copy.Objects[0].Digest)
+	require.Len(t, second.Files, 2, "the new manifest and the file that changed")
+	second.Done(nil)
+	e.idle(t)
+	e.saver.sessionEnded("s", "claim")
+	require.Zero(t, e.adapter.exports.count())
+}
+
+func TestVolumeSaverWriterDuringCopy(t *testing.T) {
+	e := newSaverEnv(t)
+	e.adapter.ledger.sessionStarted("s", "client", "claim")
+	ident := cachevolumedir.Identity{Key: "rust-inc"}
+	copying := make(chan struct{})
+	resume := make(chan struct{})
+	var once sync.Once
+	logs := captureLogs(t, func(msg string) {
+		if msg == copyBeginsMsg {
+			once.Do(func() {
+				close(copying)
+				select {
+				case <-resume:
+				case <-e.ctx.Done():
+				}
+			})
+		}
+	})
+	e.mount(t, "s", ident, manyFiles("before", 3))
+	select {
+	case <-copying:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the early copy did not start")
+	}
+	e.mount(t, "s", ident, map[string]string{"file01": "after"})
+	close(resume)
+	save := e.take(t)
+	require.Equal(t, []string{"claim"}, save.Claims)
+	save.Done(nil)
+	e.idle(t)
+	require.Len(t, logs.find(t, copyBeginsMsg, ident.Key), 2, "the later mount required a fresh copy")
+	require.Len(t, logs.find(t, copyMadeMsg, ident.Key), 1, "only the second copy was offered")
+	e.saver.sessionEnded("s", "claim")
+	require.Zero(t, e.adapter.exports.count())
+}
+
+func TestVolumeSaverSessionEndRetriesEarlyFailure(t *testing.T) {
+	t.Parallel()
+	e := newSaverEnv(t)
+	e.adapter.ledger.sessionStarted("s", "client", "claim")
+	ident := cachevolumedir.Identity{Key: "git-db"}
+	e.mount(t, "s", ident, manyFiles("git", 3))
+	first := e.take(t)
+	first.Done(errors.New("upload failed"))
+	e.idle(t)
+	e.saver.sessionEnded("s", "claim")
+	second := e.take(t)
+	require.Equal(t, first.Claims, second.Claims)
+	require.Len(t, second.Files, len(second.Copy.Objects))
+	second.Done(nil)
+	e.idle(t)
+}
+
+func TestVolumeSaverSessionEndsDuringUpload(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failure=%t", fail), func(t *testing.T) {
+			t.Parallel()
+			e := newSaverEnv(t)
+			e.adapter.ledger.sessionStarted("s", "client", "claim")
+			ident := cachevolumedir.Identity{Key: "git-db"}
+			e.mount(t, "s", ident, manyFiles("git", 3))
+			first := e.take(t)
+			e.saver.sessionEnded("s", "claim")
+			require.Equal(t, 2, e.adapter.exports.count(), "teardown accounted for the fallback")
+			if fail {
+				first.Done(errors.New("upload failed"))
+				retry := e.take(t)
+				require.Equal(t, first.Claims, retry.Claims)
+				retry.Done(nil)
+			} else {
+				first.Done(nil)
+			}
+			e.idle(t)
+			e.none(t)
+		})
+	}
+}
+
+func TestVolumeSaverSessionEndBeatsDelay(t *testing.T) {
+	t.Parallel()
+	e := newSaverEnv(t)
+	e.adapter.ledger.sessionStarted("s", "client", "claim")
+	ident := cachevolumedir.Identity{Key: "short-lived"}
+	e.mount(t, "s", ident, manyFiles("f", 3))
+	e.saver.sessionEnded("s", "claim")
+	require.Equal(t, 1, e.adapter.exports.count())
+	e.take(t).Done(nil)
+	e.idle(t)
+	time.Sleep(volumeIdleDelay)
+	e.none(t)
+	require.Zero(t, e.adapter.exports.count())
 }
 
 // A session that ends saves the volumes it mounted for writing, with its claim:

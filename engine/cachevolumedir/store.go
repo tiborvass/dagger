@@ -157,6 +157,7 @@ type Store struct {
 	// this engine, which stay marked until it exits.
 	used    map[string]map[string]Identity
 	service map[string]struct{}
+	onIdle  func(id string)
 	// acquiring counts Acquire calls in progress, which Close waits out like
 	// pins: they may be creating a volume before they hold a pin.
 	acquiring int
@@ -354,14 +355,20 @@ func (p *Pin) FirstPin() bool {
 func (p *Pin) Release() {
 	p.once.Do(func() {
 		p.s.mu.Lock()
-		defer p.s.mu.Unlock()
 		st := p.s.pins[p.id]
-		if st == nil {
-			return
+		var idle func(string)
+		if st != nil {
+			st.count--
+			if p.writable {
+				st.writers--
+				if st.writers == 0 {
+					idle = p.s.onIdle
+				}
+			}
 		}
-		st.count--
-		if p.writable {
-			st.writers--
+		p.s.mu.Unlock()
+		if idle != nil {
+			idle(p.id)
 		}
 	})
 }

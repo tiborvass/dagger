@@ -12,8 +12,8 @@ import (
 	"sync"
 )
 
-// ErrBusy is returned by ReadPin when a step has the volume mounted for
-// writing.
+// ErrBusy is returned by ReadPin when a writer is active or a service has
+// mounted the volume for writing.
 var ErrBusy = errors.New("cache volume is mounted for writing")
 
 // A ReadPin keeps a volume from being collected while a save reads it. Unlike
@@ -28,9 +28,9 @@ type ReadPin struct {
 	once  sync.Once
 }
 
-// ReadPin pins the volume for reading. It returns ErrBusy at once if a step has
-// the volume mounted for writing, and an error that wraps fs.ErrNotExist if
-// the volume is not in the directory.
+// ReadPin pins the volume for reading. It returns ErrBusy for active writers
+// and service volumes, and an error that wraps fs.ErrNotExist if the volume
+// is not in the directory.
 func (s *Store) ReadPin(ident Identity) (*ReadPin, error) {
 	id := ident.ID()
 	s.mu.Lock()
@@ -48,7 +48,7 @@ func (s *Store) ReadPin(ident Identity) (*ReadPin, error) {
 		st = &pinState{}
 		s.pins[id] = st
 	}
-	if st.writers > 0 {
+	if _, service := s.service[id]; service || st.writers > 0 {
 		return nil, fmt.Errorf("pin cache volume %q: %w", ident.Key, ErrBusy)
 	}
 	st.count++
@@ -83,6 +83,35 @@ func (r *ReadPin) Release() {
 	})
 }
 
+// OnIdle registers a callback for the last writable pin's release. It runs
+// outside the store lock. A writer may already have returned by then.
+func (s *Store) OnIdle(fn func(id string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onIdle = fn
+}
+
+// TakeIdleUsers transfers the idle volume's pending uses to the saver.
+// A later writable mount records a new use even during an upload.
+func (s *Store) TakeIdleUsers(id string) (Identity, []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.pins[id]
+	if _, service := s.service[id]; service || st == nil || st.writers != 0 || s.lock == nil {
+		return Identity{}, nil
+	}
+	var ident Identity
+	var sessions []string
+	for session, used := range s.used {
+		if volume, ok := used[id]; ok {
+			ident = volume
+			sessions = append(sessions, session)
+			delete(used, id)
+		}
+	}
+	return ident, sessions
+}
+
 // NoteUse records that a step of the session mounted the volume, for the
 // session's save. Only a writable mount counts, and a writable mount by a
 // service marks the volume as one that no save of this engine takes, for as
@@ -104,9 +133,8 @@ func (s *Store) NoteUse(session string, ident Identity, writable, byService bool
 	s.used[session][id] = ident
 }
 
-// TakeUsed returns the volumes the session mounted writable, except those a
-// service has mounted writable on this engine, and forgets them, ordered by
-// key.
+// TakeUsed returns and forgets the session's remaining writable mounts,
+// ordered by key, excluding volumes a service mounted writable.
 func (s *Store) TakeUsed(session string) []Identity {
 	s.mu.Lock()
 	defer s.mu.Unlock()
